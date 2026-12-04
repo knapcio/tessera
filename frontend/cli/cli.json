@@ -74,6 +74,14 @@
           "takes": true
         },
         {
+          "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--lora",
+          "takes": true
+        },
+        {
           "flag": "--kv-cache-tokens",
           "takes": true
         },
@@ -155,14 +163,6 @@
         },
         {
           "flag": "--script",
-          "takes": true
-        },
-        {
-          "flag": "--lora",
-          "takes": true
-        },
-        {
-          "flag": "--overlay",
           "takes": true
         },
         {
@@ -424,14 +424,6 @@
             },
             {
               "flag": "--script",
-              "takes": true
-            },
-            {
-              "flag": "--lora",
-              "takes": true
-            },
-            {
-              "flag": "--overlay",
               "takes": true
             },
             {
