@@ -582,6 +582,16 @@ impl Device {
         cache.map(|(_, c)| c.value)
     }
 
+    /// Seconds each launch after a cover's first hides.
+    pub fn overlap(&self) -> f64 {
+        let constants = self.model.as_ref().map(|m| m.constants());
+        let found = constants
+            .iter()
+            .flatten()
+            .find(|(name, _)| *name == "overlap");
+        found.map_or(0.0, |(_, c)| c.value)
+    }
+
     /// Whether `weights` bytes are too many for the cache.
     pub fn streams(&self, weights: usize) -> bool {
         self.cache().is_some_and(|cache| weights as f64 > cache)

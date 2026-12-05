@@ -51,6 +51,8 @@ pub(crate) struct Sm {
     pub floor: Const,
     /// Seconds a memory-bound launch takes to fill and drain.
     pub fill: Const,
+    /// Seconds a follow-on launch hides behind the one before.
+    pub overlap: Const,
     /// Peak float32 multiply-adds, in flops a second.
     pub fp32: Const,
     /// Peak fp16 tensor-core rate, in flops a second.
@@ -119,6 +121,7 @@ pub(crate) fn gb10() -> Nvidia {
             3.0e-6,
             "single-row products sit this far above their byte floor",
         ),
+        overlap: m(2.1e-6, "32-row matmuls: each extra launch of a cover"),
         fp32: i(25.8e12, "128 lanes x 48 SMs x 2.1 GHz x 2"),
         fp16: m(99.7e12, "m16n8k16 loop, 16 accumulators, at 2.1 GHz"),
         fp8: m(203.6e12, "m16n8k32 block-scaled 8-bit loop at 2.1 GHz"),
@@ -172,6 +175,7 @@ pub(crate) fn ga10x(name: &str, sms: usize, bandwidth: f64, l2: f64, group_bytes
             3.0e-6,
             "single-row products sit this far above their byte floor",
         ),
+        overlap: a(0.0, "not measured here"),
         fp32: i(
             2.0 * 128.0 * sms as f64 * clock,
             "128 lanes x 2 flops x SMs x clock",
@@ -214,6 +218,7 @@ pub(crate) fn scaled(
     n.sm.read = i(bandwidth * 0.85, "scaled from bus bandwidth");
     n.sm.scan = i(bandwidth * 0.50, "scaled from bus bandwidth");
     n.sm.write = i(bandwidth * 0.70, "scaled from bus bandwidth");
+    n.sm.overlap = a(0.0, "measured on GB10 alone");
     let cached = (n.sm.cached.value * scale).max(bandwidth * 2.0);
     n.sm.cached = i(cached, "scaled by SM count");
     n.sm.fp32 = i(n.sm.fp32.value * scale, "scaled by SM count");
@@ -383,6 +388,7 @@ impl Chip for Nvidia {
             ("near", s.near),
             ("floor", s.floor),
             ("fill", s.fill),
+            ("overlap", s.overlap),
             ("fp32", s.fp32),
             ("fp16", s.fp16),
             ("fp8", s.fp8),

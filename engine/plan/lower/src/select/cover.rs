@@ -602,6 +602,15 @@ impl<'a> Cover<'a> {
             .map(|d| self.seconds(zone, d))
             .sum::<Option<f64>>();
         let mut cost = seconds.ok_or(Why::Seconds)?;
+        // Launches after a weightless lead overlap the ones before.
+        let weighed = |d: &Draft| {
+            d.reads
+                .iter()
+                .any(|r| matches!(r, Read::Node(t) if self.tree.weighed(*t)))
+        };
+        if self.streams && drafts.first().is_some_and(|d| !weighed(d)) {
+            cost -= self.device.overlap() * (drafts.len() - 1) as f64;
+        }
         cost += self.widening(zone, drafts) + self.narrowing(zone, t, drafts);
         reads_into(drafts, read_buf);
         let mut below = 0.0;

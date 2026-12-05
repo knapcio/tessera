@@ -78,6 +78,9 @@ fn gb10_streams_and_stalls() {
         plain.trip.serial = false;
         assert_eq!(rtx.estimate(&load), rtx.estimate(&plain));
     }
+    assert_eq!(constant(&rtx, "overlap").value, 0.0);
+    // Follow-on launches hide part of their floor.
+    assert!(constant(&chip, "overlap").value > 0.0);
     let constants = chip.constants();
     let measured = constants.iter().filter(|(_, c)| c.tag == Tag::Measured);
     assert!(measured.count() > constants.len() / 2);
