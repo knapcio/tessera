@@ -728,10 +728,24 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
     }
     if (tid == 0u) meta[0] = t_carry;
     prim::block_sync();
-    for (u32 r = tid; r < rows; r += 256u) {
-        u32 raw = ids[r];
-        u32 b = (raw >= first && raw - first < count) ? (raw - first) : count;
-        order[atomicAdd(cursor + b, 1u)] = r;
+    // Warps take turns, so bucket rows keep their order.
+    for (u32 base = 0u; base < rows; base += 256u) {
+        u32 r = base + tid;
+        u32 b = 0xFFFFFFFFu;
+        if (r < rows) {
+            u32 raw = ids[r];
+            b = (raw >= first && raw - first < count) ? (raw - first) : count;
+        }
+        u32 peers = __match_any_sync(0xFFFFFFFFu, b);
+        u32 below = peers & ((1u << lane) - 1u);
+        for (u32 w = 0u; w < 8u; w++) {
+            if (warp == w && r < rows) {
+                order[cursor[b] + __popc(below)] = r;
+                __syncwarp(peers);
+                if (below == 0u) cursor[b] += __popc(peers);
+            }
+            prim::block_sync();
+        }
     }
 }
 
