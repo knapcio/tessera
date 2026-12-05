@@ -212,19 +212,11 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         load.trip.fp8_flops = if k512 { 16_384.0 } else { 4_096.0 };
         load.trip.loads = if k512 { 10.25 } else { 3.0 };
         load.trip.width = 16.0;
-    } else if k.tier == 3 && k.dbuf {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
-        load.trip.loads = 20.25;
-        load.trip.width = 16.0;
-        load.trip.e4m3 = 128.0;
     } else if k.tier == 3 {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
-        load.trip.loads = 20.25;
-        load.trip.width = 16.0;
-        load.trip.float = 128.0;
-        load.trip.e4m3 = 256.0;
+        let t = &mut load.trip;
+        // Every column tile re-reads x, waiting behind the weights.
+        (t.held, t.loads, t.width, t.serial, t.bf16_flops) = (80.0, 20.25, 16.0, true, 8192.0);
+        (t.float, t.e4m3) = if k.dbuf { (0.0, 128.0) } else { (128.0, 256.0) };
     } else {
         let rows = match k.tier {
             0 => 8,
@@ -388,7 +380,9 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         17..=32 => 2,
         _ => return None,
     };
-    if !r64_dbuf && tier != 3 {
+    // GB10 keeps unquantized activations on 2-4 row decodes.
+    let gate = super::tune::Mxfp8Tune::at(&tree.knobs, mx_target(tree, first.m));
+    if (!r64_dbuf && tier != 3) || first.m < gate.multi_min_rows() {
         return None;
     }
     let mx_tune = super::tune::Mxfp8Tune::of(&tree.knobs);

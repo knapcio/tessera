@@ -440,3 +440,66 @@ fn knob_explain_trace() {
         && r.from == "entry"));
     assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
 }
+
+/// Weight reads report a mixed weight's exact span.
+#[test]
+fn weight_reads_exact() {
+    let ty = |dims: Vec<tessera_graph::DimExpr>| TensorType {
+        dtype: DType::F32,
+        shape: Shape(dims),
+        placement: Placement::Replicated,
+    };
+    let (x_ty, w_ty) = (
+        ty(vec![Rows.into(), 16u64.into()]),
+        ty(vec![16u64.into(), 16u64.into()]),
+    );
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 4)]);
+    g.weights.push(Weight {
+        path: Vec::new(),
+        ty: w_ty.clone(),
+    });
+    for (op, args, ty) in [
+        (Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone()),
+        (Op::Weight(0), vec![], w_ty),
+        (Op::Matmul, vec![NodeId(0), NodeId(1)], x_ty.clone()),
+    ] {
+        g.nodes.push(Node {
+            op,
+            args,
+            ty,
+            numerics: None,
+        });
+    }
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![Port {
+            role: Role::Tokens,
+            ty: x_ty,
+        }],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: NodeId(2),
+        }],
+    });
+    let propose = |tree: &Tree, at: T| {
+        let node = tree.node(at);
+        matches!(node.term, Term::Op(Op::Matmul)).then_some(())?;
+        let fixed = FixedGpu { heavy: false };
+        Some(vec![Draft::new(
+            fixed,
+            [node.args[0], node.args[1]],
+            tree.elements(at),
+        )])
+    };
+    let rule = Rule::made("weight_mm", "way_zone_test", propose as ProposeFn);
+    let dev = Device::default().on(gb10_platform()).adding(rule);
+    let mut plan = lower(&g, 0, &[(Rows, 4)], &dev).expect("lowers");
+    plan.weights[0].bytes = Some(100);
+    let slot = plan.weights[0].slot;
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.reads.contains(&slot))
+        .expect("reads w");
+    assert_eq!(plan.weight_reads(step), [100]);
+}

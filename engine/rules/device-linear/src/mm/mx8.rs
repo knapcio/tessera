@@ -7,6 +7,8 @@ use tessera_lower::module::Target;
 tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8_mx8" as Mx8Tune;
     min_rows = 64, knob 16..=512;
+    prep_min_rows, knob 16..=512, unset;
+    prep_min_rows = 65, chip "sm_121";
     min_groups = 40, knob 1..=2048;
     target_groups = 64, knob 1..=2048;
     prep_min_blocks, knob 1..=16, unset;
@@ -465,7 +467,8 @@ fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let target = mx_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
-    if site.form.name() != "mxfp8" || site.m < mx_tune.min_rows() {
+    let prep = (!site.x_mx8).then(|| mx_tune.prep_min_rows()).flatten();
+    if site.form.name() != "mxfp8" || site.m < prep.unwrap_or(mx_tune.min_rows()) {
         return None;
     }
     let chunks = site.k / 256;

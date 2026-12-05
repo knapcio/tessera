@@ -678,9 +678,36 @@ impl<'a> Cover<'a> {
                 .device
                 .all_reduce(moved(&*d.kernel, d.len, form.bytes(d.len)));
         }
-        let weight = |r: &Read| matches!(r, Read::Node(t) if self.tree.weighed(*t));
-        let cold = self.streams && d.reads.iter().any(weight);
-        Some(self.device.seconds_ref(zone, &d.kernel, d.len, cold))
+        let mut weights = Vec::new();
+        for r in &d.reads {
+            if let Read::Node(t) = r
+                && self.tree.weighed(*t)
+            {
+                weights.push(self.weight_bytes(*t));
+            }
+        }
+        if self.streams && !weights.is_empty() {
+            return Some(
+                self.device
+                    .seconds_streaming(zone, &d.kernel, d.len, &weights),
+            );
+        }
+        Some(self.device.seconds_ref(zone, &d.kernel, d.len, false))
+    }
+
+    /// A weight's bytes, at its exact span when mixed.
+    fn weight_bytes(&self, t: T) -> usize {
+        let node = self.tree.node(t);
+        let exact = match node.term {
+            Term::Leaf(Home::Weight(w)) => {
+                let path = PathSeg::dotted(&self.tree.g.weights[w as usize].path);
+                self.device
+                    .pins
+                    .mixed_bytes(&path, self.tree.share(t), &node.shape)
+            }
+            _ => None,
+        };
+        exact.unwrap_or_else(|| self.tree.bytes(t))
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.

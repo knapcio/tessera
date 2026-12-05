@@ -386,6 +386,8 @@ fn fast_mm_loads() {
     let (mn, ms) = ("fast_mm_mxfp8_mx8", "fast_mm_mxfp8_mx8_sk");
     let (en, es) = ("tessera_mm_mxfp8_mx8", "tessera_mm_mxfp8_mx8_sk");
     assert!(mx(32, &[]).is_none());
+    let prep = ["fast_mm_mxfp8_mx8:prep_min_rows=65"];
+    assert!(mx(64, &prep).is_none() && mx(65, &prep).is_some());
     assert_eq!(mx(32, &["fast_mm_mxfp8_mx8:min_rows=32"]), Some((mn, en)));
     assert!(mx(128, &["fast_mm_mxfp8_mx8:min_rows=256"]).is_none());
     assert_eq!(
@@ -750,15 +752,11 @@ fn norm_mxfp8_device(knobs: Knobs) -> Device {
 
 #[test]
 fn mxfp8_edges_skip_prep() {
-    let g = norm_mxfp8_graph(128);
-    let ns = step_names(&g, 128, &norm_mxfp8_device(Knobs::default()));
-    let no_cast = !ns
-        .iter()
-        .any(|n| n.contains("widen") || n.contains("narrow"));
-    assert!(
-        ns.contains(&"fast_norm_mxfp8") && !ns.contains(&"fast_mm_mxfp8_prep") && no_cast,
-        "{ns:?}"
-    );
+    let dev = norm_mxfp8_device(Knobs::default());
+    let ns = step_names(&norm_mxfp8_graph(128), 64, &dev);
+    let cast = |n: &&str| n.contains("widen") || n.contains("narrow");
+    let prep = ns.contains(&"fast_mm_mxfp8_prep") || !ns.contains(&"fast_norm_mxfp8");
+    assert!(!ns.iter().any(cast) && !prep, "{ns:?}");
 }
 
 #[test]

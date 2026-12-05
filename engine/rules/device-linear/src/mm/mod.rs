@@ -425,9 +425,9 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         }
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit => {
             let dbuf = matches!(k.kind, Mxfp8TallDbuf | Mxfp8TallDbufSplit);
-            let (fl, e4) = if dbuf { (0.0, 128.0) } else { (128.0, 256.0) };
-            (t.held, t.bf16_flops, t.loads, t.width, t.float, t.e4m3) =
-                (80.0, 8192.0, 20.25, 16.0, fl, e4);
+            (t.float, t.e4m3) = if dbuf { (0.0, 128.0) } else { (128.0, 256.0) };
+            (t.held, t.bf16_flops, t.loads, t.width, t.serial) =
+                (80.0, 8192.0, 20.25, 16.0, xt > 0);
         }
         Int4 | Int4Split => set(t, 1024, 9.0),
         Int4Wide | Int4WideSplit => set(t, 2048, 9.0),
