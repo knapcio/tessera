@@ -196,3 +196,8 @@ fn dflash_staged_d2d_parity() {
 fn dflash_online_ttt() {
     tessera_speculate_cases::testing::run_ttt_checks();
 }
+
+#[test]
+fn dflash_suffix_stitch() {
+    tessera_speculate_cases::testing::run_suffix_checks();
+}
