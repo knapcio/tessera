@@ -1,6 +1,7 @@
 //! Routed and shared exlr8 expert storage and manifest widths.
 
-use super::format::{Xxh64, coded, read_checksums};
+use super::format::{coded, read_checksums};
+use super::pack::verify_experts_batched;
 use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
@@ -394,15 +395,21 @@ pub(crate) fn has_shared(idx: &File) -> bool {
 
 /// Routed and shared widths, experts, and ffn from index.
 pub(crate) fn sizes(idx: &File, probe_k2: u32, shared_k2: u32) -> Option<Sizes> {
-    let hidden = idx.shape("signs.in")?[0];
-    let shared_hidden = idx.shape("shared.signs.in").map_or(hidden, |s| s[0]);
+    let hidden = *idx.shape("signs.in")?.first()?;
+    let shared_hidden = match idx.shape("shared.signs.in") {
+        Some(s) => *s.first()?,
+        None => hidden,
+    };
     let p = if has_gate(idx) { "gate" } else { "up" };
     let &[experts, ffn] = idx.shape(&format!("{}.{p}.svh", width_tag(probe_k2)))? else {
         return None;
     };
     let shared_ffn = idx
         .shape(&format!("shared.{}.{p}.svh", width_tag(shared_k2)))
-        .and_then(|s| (s.len() == 2).then_some(s[1]))
+        .and_then(|s| match s {
+            &[_, f] => Some(f),
+            _ => None,
+        })
         .unwrap_or(ffn);
     Some(Sizes {
         hidden,
@@ -812,6 +819,29 @@ pub(crate) fn check_shared_side(
     Ok(())
 }
 
+/// Expert codes files needed to inspect `layer`'s forms.
+pub(crate) fn layer_code_files(
+    layer: usize,
+    widths: &Widths,
+    fallback_k2: u32,
+    projs: &[Proj],
+    want_shared: bool,
+    out: &mut Vec<String>,
+) {
+    for &p in projs {
+        let kr = widths.get(layer, false, p, fallback_k2);
+        out.push(codes_file(layer, kr));
+        if let Some(each) = widths.mixed(layer, p) {
+            for k2 in distinct(each) {
+                out.push(codes_file(layer, k2));
+            }
+        }
+        if want_shared {
+            out.push(codes_file(layer, widths.get(layer, true, p, fallback_k2)));
+        }
+    }
+}
+
 /// Identifies one expert projection for checksum verification.
 #[derive(Clone, Copy)]
 pub(crate) struct Spec {
@@ -920,43 +950,20 @@ pub(crate) fn verify_base(
             each.len()
         )));
     }
-    let mut raw = vec![0u8; unit_bytes];
-    for j in 0..e_count {
-        if mix.is_some_and(|each| each[j] != k2) {
-            continue;
-        }
-        let blk = &block[j * blocks * 2..(j + 1) * blocks * 2];
-        for u in 0..units {
-            let slot = (j * n_projs + p_idx) * units + u;
-            let off = u64::try_from(index[slot * 2])
-                .map_err(|_| Error::Format(format!("{idx_k}: negative offset")))?;
-            let len = u64::try_from(index[slot * 2 + 1])
-                .map_err(|_| Error::Format(format!("{idx_k}: negative length")))?;
-            if len != unit_bytes as u64
-                || off < data_a
-                || off.checked_add(len).is_none_or(|end| end > data_b)
-            {
-                return Err(Error::Format(format!(
-                    "layer {layer} expert {j} {p} unit {u} {wtag}: lies outside {tensor}"
-                )));
-            }
-            codes.read_into(&tensor, off - data_a, &mut raw)?;
-            let c0 = (j * inter + 128 * u) * 2;
-            let mut h = Xxh64::new();
-            h.update(&raw);
-            h.update(&chan[c0..c0 + 256]);
-            h.update(blk);
-            if let Some(ids) = &cids {
-                h.update(&[ids[j]]);
-            }
-            let got = h.finish();
-            if got != want[slot] {
-                return Err(Error::Format(format!(
-                    "layer {layer} expert {j} {p} unit {u} {wtag}: base checksum {got:#x} != {:#x}",
-                    want[slot]
-                )));
-            }
-        }
-    }
-    Ok(())
+    let active: Vec<usize> = (0..e_count)
+        .filter(|&j| mix.is_none_or(|each| each[j] == k2))
+        .collect();
+    verify_experts_batched(
+        codes,
+        &tensor,
+        (data_a, data_b),
+        (layer, p, wtag.as_str(), idx_k.as_str()),
+        (n_projs, p_idx, units, unit_bytes, inter, blocks),
+        &active,
+        &index,
+        &want,
+        &chan,
+        &block,
+        cids.as_deref(),
+    )
 }

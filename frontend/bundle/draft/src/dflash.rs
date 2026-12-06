@@ -157,7 +157,6 @@ impl Offer for Overlay<'_> {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
     }
-
     fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, tessera_checkpoint::Error> {
         if let Some((parent, i, count)) = self.stacked.get(name) {
             let all = self.primary.floats(parent)?;
@@ -165,7 +164,6 @@ impl Offer for Overlay<'_> {
         }
         self.source(name).floats(name)
     }
-
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
         if let Some((parent, i, count)) = self.stacked.get(name) {
             let all = self.primary.packed(parent)?;
@@ -173,7 +171,6 @@ impl Offer for Overlay<'_> {
         }
         self.source(name).packed(name)
     }
-
     fn packed_rows(
         &self,
         name: &str,
@@ -181,7 +178,6 @@ impl Offer for Overlay<'_> {
     ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
         self.source(name).packed_rows(name, rows)
     }
-
     fn packed_axis(
         &self,
         name: &str,
@@ -193,7 +189,6 @@ impl Offer for Overlay<'_> {
         }
         self.source(name).packed_axis(name, axis, range)
     }
-
     fn packed_axes(
         &self,
         name: &str,
@@ -205,7 +200,6 @@ impl Offer for Overlay<'_> {
         }
         self.source(name).packed_axes(name, axis0, inner)
     }
-
     fn raw_span(
         &self,
         name: &str,
@@ -215,18 +209,19 @@ impl Offer for Overlay<'_> {
             false => self.source(name).raw_span(name),
         }
     }
-
     fn origin(&self) -> Option<String> {
         match (self.primary.origin(), self.fallback.origin()) {
             (Some(a), Some(b)) => Some(format!("{a}, {b}")),
             (a, b) => a.or(b),
         }
     }
-
     fn notes(&self) -> Vec<String> {
         let mut out = self.primary.notes();
         out.extend(self.fallback.notes());
         out
+    }
+    fn max_readers(&self) -> usize {
+        self.primary.max_readers().min(self.fallback.max_readers())
     }
 }
 
@@ -754,6 +749,9 @@ impl Offer for MeldedOffer {
 
     fn origin(&self) -> Option<String> {
         self.file.origin()
+    }
+    fn max_readers(&self) -> usize {
+        self.file.max_readers()
     }
 }
 

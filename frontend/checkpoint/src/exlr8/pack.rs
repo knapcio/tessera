@@ -1,12 +1,19 @@
 //! Parallel packing helpers for exlr8 block and fp8-row matrices.
 
-use super::format::coded;
+use super::experts::{self, Forms, Proj, Widths};
+use super::format::{Xxh64, coded};
 use super::qheal::View;
 use crate::file::{Error, File, Shards};
 use crate::offer::{Offer, narrow};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use tessera_engine::{E4M3, Reads, trellis};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tessera_engine::trellis::{self, Codebook};
+use tessera_engine::{E4M3, Reads};
+
+/// Maximum bytes buffered per batched checksum verification read.
+pub(crate) const VERIFY_CHUNK_BYTES: usize = 4 << 20;
 
 /// Lookup table for all 256 E4M3 byte values.
 pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
@@ -211,26 +218,307 @@ pub(crate) fn pack_turned(
     Ok(out)
 }
 
-/// Opens a batch of local safetensors shards in parallel.
-pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(String, Arc<File>)> {
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(missing.len());
-        for &file in missing {
-            handles.push(scope.spawn(move || {
-                let path = dir.join(format!("{file}.safetensors"));
-                File::open_with(&path, reads)
-                    .ok()
-                    .map(|f| (file.into(), Arc::new(f)))
-            }));
+/// Verifies base expert checksums with bounded batched reads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_experts_batched(
+    codes: &File,
+    tensor: &str,
+    data_range: (u64, u64),
+    (layer, p, wtag, idx_k): (usize, &str, &str, &str),
+    (n_projs, p_idx, units, unit_bytes, inter, blocks): (usize, usize, usize, usize, usize, usize),
+    active: &[usize],
+    index: &[i64],
+    want: &[u64],
+    chan: &[u8],
+    block: &[u8],
+    cids: Option<&[u8]>,
+) -> Result<(), Error> {
+    if active.is_empty() || units == 0 {
+        return Ok(());
+    }
+    let (data_a, data_b) = data_range;
+    let max_run = (VERIFY_CHUNK_BYTES / unit_bytes.max(1)).max(1);
+    let mut buf = Vec::new();
+    for &j in active {
+        let blk = &block[j * blocks * 2..(j + 1) * blocks * 2];
+        let base_slot = (j * n_projs + p_idx) * units;
+        let mut u = 0;
+        while u < units {
+            let slot0 = base_slot + u;
+            let off0 = u64::try_from(index[slot0 * 2])
+                .map_err(|_| Error::Format(format!("{idx_k}: negative offset")))?;
+            let len0 = u64::try_from(index[slot0 * 2 + 1])
+                .map_err(|_| Error::Format(format!("{idx_k}: negative length")))?;
+            if len0 != unit_bytes as u64
+                || off0 < data_a
+                || off0.checked_add(len0).is_none_or(|end| end > data_b)
+            {
+                return Err(Error::Format(format!(
+                    "layer {layer} expert {j} {p} unit {u} {wtag}: lies outside {tensor}"
+                )));
+            }
+            let limit = (units - u).min(max_run);
+            let mut run = 1;
+            while run < limit {
+                let slot = base_slot + u + run;
+                let off = u64::try_from(index[slot * 2]).ok();
+                let len = u64::try_from(index[slot * 2 + 1]).ok();
+                let want_off = off0.checked_add((run * unit_bytes) as u64);
+                let ok = len == Some(unit_bytes as u64)
+                    && off == want_off
+                    && off.is_some_and(|o| {
+                        o >= data_a
+                            && o.checked_add(unit_bytes as u64)
+                                .is_some_and(|e| e <= data_b)
+                    });
+                if !ok {
+                    break;
+                }
+                run += 1;
+            }
+            let total = run * unit_bytes;
+            if buf.len() < total {
+                buf.resize(total, 0);
+            }
+            codes.read_into_one(tensor, off0 - data_a, &mut buf[..total])?;
+            for k in 0..run {
+                let cur_u = u + k;
+                let slot = base_slot + cur_u;
+                let c0 = (j * inter + 128 * cur_u) * 2;
+                let mut h = Xxh64::new();
+                h.update(&buf[k * unit_bytes..(k + 1) * unit_bytes]);
+                h.update(&chan[c0..c0 + 256]);
+                h.update(blk);
+                if let Some(ids) = cids {
+                    h.update(&[ids[j]]);
+                }
+                let got = h.finish();
+                if got != want[slot] {
+                    return Err(Error::Format(format!(
+                        "layer {layer} expert {j} {p} unit {cur_u} {wtag}: base checksum {got:#x} != {:#x}",
+                        want[slot]
+                    )));
+                }
+            }
+            u += run;
         }
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            if let Some(pair) = h.join().expect("shard open") {
-                out.push(pair);
+    }
+    Ok(())
+}
+
+/// Opens local safetensors shards with bounded worker threads.
+pub(crate) fn open_local(
+    dir: &Path,
+    missing: &[&str],
+    reads: Reads,
+) -> (Vec<(String, Arc<File>)>, bool) {
+    if missing.is_empty() {
+        return (Vec::new(), true);
+    }
+    let workers = crate::disk::dir_max_readers(dir).min(missing.len());
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(Vec::with_capacity(missing.len()));
+    let run_worker = || {
+        let mut local = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&file) = missing.get(idx) else {
+                break;
+            };
+            let path = dir.join(format!("{file}.safetensors"));
+            if let Ok(f) = File::open_with(&path, reads) {
+                local.push((file.into(), Arc::new(f)));
             }
         }
-        out
+        if !local.is_empty() {
+            out.lock().expect("open_local").extend(local);
+        }
+    };
+    if workers <= 1 {
+        run_worker();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+    let opened = out.into_inner().expect("open_local");
+    let all_ok = opened.len() == missing.len();
+    (opened, all_ok)
+}
+
+fn projs_of(idx: &File) -> &'static [Proj] {
+    match experts::has_gate(idx) {
+        true => &Proj::ALL,
+        false => &Proj::NO_GATE,
+    }
+}
+
+/// Trellis forms for one routed layer's projections.
+pub(crate) fn layer_forms(
+    layer: usize,
+    idx: &File,
+    widths: &Widths,
+    fb: u32,
+    codebook_of: &dyn Fn(&str, bool, Proj) -> Result<Codebook, String>,
+) -> Result<Forms, String> {
+    let projs = projs_of(idx);
+    let want_shared = widths.check_layer(layer, projs)? || experts::has_shared(idx);
+    let (mut routed, mut shared) = ([None; 3], [None; 3]);
+    for &p in projs {
+        let kr = widths.get(layer, false, p, fb);
+        let ks = widths.get(layer, true, p, fb);
+        let book = |k2: u32, is_shared: bool| -> Result<Codebook, String> {
+            let file = experts::codes_file(layer, k2);
+            let cb = codebook_of(&file, is_shared, p)?;
+            let ok = match is_shared {
+                true => trellis::turned_for_half(k2, cb).is_some(),
+                false => trellis::form_for_half(k2, cb).is_some(),
+            };
+            let tag = experts::width_tag(k2);
+            ok.then_some(cb)
+                .ok_or_else(|| format!("layer {layer}: {file}.safetensors lacks {tag} {cb:?}"))
+        };
+        let rbook = book(kr, false)?;
+        routed[p as usize] = Some(match widths.mixed(layer, p) {
+            Some(each) => {
+                for k2 in experts::distinct(each) {
+                    if !k2.is_multiple_of(2) {
+                        let tag = experts::width_tag(k2);
+                        return Err(format!(
+                            "layer {layer}: mixed {} {tag} unsupported",
+                            p.name()
+                        ));
+                    }
+                    if book(k2, false)? != rbook {
+                        return Err(format!("layer {layer}: mixed {} codebooks", p.name()));
+                    }
+                }
+                trellis::mixed_for(rbook)
+                    .ok_or_else(|| format!("layer {layer}: mixed {rbook:?} unsupported"))?
+            }
+            None => trellis::form_for_half(kr, rbook).ok_or_else(|| {
+                let tag = experts::width_tag(kr);
+                format!("layer {layer}: {tag} {rbook:?} unsupported")
+            })?,
+        });
+        if want_shared {
+            shared[p as usize] = trellis::turned_for_half(ks, book(ks, true)?);
+            experts::check_shared_side(idx, layer, ks, p)?;
+        }
+    }
+    Ok(Forms {
+        routed,
+        shared: want_shared.then_some(shared),
     })
+}
+
+/// Opens one bounded chunk of expert index and code shards.
+pub(crate) fn open_expert_chunk(
+    dir: &Path,
+    reads: Reads,
+    files_lock: &Mutex<HashMap<String, Arc<File>>>,
+    idx_names: &[(usize, String)],
+    widths: &Widths,
+    fb: u32,
+    exists: impl Fn(&str) -> bool,
+) -> bool {
+    let mut idx_map = HashMap::new();
+    let missing_idx: Vec<&str> = {
+        let files = files_lock.lock().expect("exlr8 files");
+        idx_names
+            .iter()
+            .filter_map(|(_, f)| match files.get(f) {
+                Some(h) => {
+                    idx_map.insert(f.clone(), h.clone());
+                    None
+                }
+                None => Some(f.as_str()),
+            })
+            .collect()
+    };
+    let (opened_idx, idx_ok) = open_local(dir, &missing_idx, reads);
+    if !idx_ok {
+        return false;
+    }
+    idx_map.extend(opened_idx);
+    let mut layer_codes = Vec::new();
+    let mut all_codes = Vec::new();
+    for &(l, ref index) in idx_names {
+        let Some(f) = idx_map.get(index) else {
+            continue;
+        };
+        let projs = projs_of(f);
+        let Ok(in_manifest) = widths.check_layer(l, projs) else {
+            continue;
+        };
+        let shared = in_manifest || experts::has_shared(f);
+        let mut codes = Vec::new();
+        experts::layer_code_files(l, widths, fb, projs, shared, &mut codes);
+        codes.sort_unstable();
+        codes.dedup();
+        if codes.is_empty() || !codes.iter().all(|c| exists(c)) {
+            continue;
+        }
+        all_codes.extend(codes.iter().cloned());
+        layer_codes.push((l, index.clone(), projs[0], codes));
+    }
+    all_codes.sort_unstable();
+    all_codes.dedup();
+    let mut code_map: HashMap<String, Arc<File>> = HashMap::new();
+    let missing_codes: Vec<&str> = {
+        let files = files_lock.lock().expect("exlr8 files");
+        all_codes
+            .iter()
+            .filter_map(|f| match files.get(f) {
+                Some(h) => {
+                    code_map.insert(f.clone(), h.clone());
+                    None
+                }
+                None => Some(f.as_str()),
+            })
+            .collect()
+    };
+    let (opened_codes, codes_ok) = open_local(dir, &missing_codes, reads);
+    if !codes_ok {
+        return false;
+    }
+    code_map.extend(opened_codes);
+    let mut ready = Vec::new();
+    for (l, index, probe, codes) in layer_codes {
+        let Some(idx_f) = idx_map.get(&index) else {
+            continue;
+        };
+        if !codes.iter().all(|c| code_map.contains_key(c)) {
+            continue;
+        }
+        let valid = layer_forms(l, idx_f, widths, fb, &|file, is_shared, p| {
+            let cf = code_map.get(file).ok_or_else(String::new)?;
+            experts::codebook(cf, is_shared, p).map_err(|e| e.to_string())
+        })
+        .is_ok();
+        let (pk, sk) = (
+            widths.get(l, false, probe, fb),
+            widths.get(l, true, probe, fb),
+        );
+        if valid && experts::sizes(idx_f, pk, sk).is_some() {
+            ready.push((index, idx_f.clone(), codes));
+        }
+    }
+    if !ready.is_empty() {
+        let mut files = files_lock.lock().expect("exlr8 files");
+        for (index, idx_f, codes) in ready {
+            files.entry(index).or_insert(idx_f);
+            for c in codes {
+                if let Some(f) = code_map.get(&c) {
+                    files.entry(c).or_insert_with(|| f.clone());
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Wraps standalone `exlr8-mtp.safetensors` through `Quant` for fused 3D experts.

@@ -508,7 +508,7 @@ pub(crate) fn read_checksums(
         .collect())
 }
 
-fn slice_dim0(file: &File, name: &str, r0: usize, r1: usize) -> Result<Vec<u8>, Error> {
+fn dim0_stride(file: &File, name: &str) -> Result<(usize, usize), Error> {
     let Some(shape) = file.shape(name) else {
         return Err(Error::Missing(name.into()));
     };
@@ -519,12 +519,20 @@ fn slice_dim0(file: &File, name: &str, r0: usize, r1: usize) -> Result<Vec<u8>, 
     if dim0 == 0 || !total.is_multiple_of(dim0 as u64) {
         return Err(Error::Format(format!("{name}: bad shape {shape:?}")));
     }
+    Ok((dim0, (total / dim0 as u64) as usize))
+}
+
+fn slice_dim0(file: &File, name: &str, r0: usize, r1: usize) -> Result<Vec<u8>, Error> {
+    let (dim0, stride) = dim0_stride(file, name)?;
     if r0 >= dim0 {
         return Err(Error::Format(format!("{name}: row {r0} past {dim0}")));
     }
-    let stride = total / dim0 as u64;
     let end = r1.min(dim0);
-    file.bytes_at(name, r0 as u64 * stride, Some((end - r0) as u64 * stride))
+    file.bytes_at(
+        name,
+        (r0 * stride) as u64,
+        Some(((end - r0) * stride) as u64),
+    )
 }
 
 fn check_sum(label: &str, block: usize, got: u64, want: u64) -> Result<(), Error> {
@@ -539,15 +547,59 @@ fn check_sum(label: &str, block: usize, got: u64, want: u64) -> Result<(), Error
 fn hash_blocks(
     base: &File,
     label: &str,
-    parts: [(&str, usize); 2],
+    parts: &[(&str, usize)],
     tail: &[u8],
     want: &[u64],
 ) -> Result<(), Error> {
-    let [(a, sa), (b, sb)] = parts;
+    if want.is_empty() {
+        return Ok(());
+    }
+    let last = want.len() - 1;
+    let info: Option<Vec<(usize, usize)>> = parts
+        .iter()
+        .map(|&(name, step)| {
+            dim0_stride(base, name)
+                .ok()
+                .filter(|&(d, _)| step * last < d)
+        })
+        .collect();
+    if let Some(dims) = info {
+        let block_bytes: usize = parts
+            .iter()
+            .zip(&dims)
+            .map(|(&(_, step), &(_, stride))| step.saturating_mul(stride))
+            .fold(0usize, usize::saturating_add)
+            .max(1);
+        let chunk = (super::pack::VERIFY_CHUNK_BYTES / block_bytes).max(1);
+        let mut start = 0;
+        while start < want.len() {
+            let end = (start + chunk).min(want.len());
+            let slices: Vec<Vec<u8>> = parts
+                .iter()
+                .map(|&(name, step)| slice_dim0(base, name, step * start, step * end))
+                .collect::<Result<_, _>>()?;
+            for (off, &exp) in want[start..end].iter().enumerate() {
+                let idx = start + off;
+                let mut h = Xxh64::new();
+                for ((&(_, step), &(dim0, stride)), bytes) in parts.iter().zip(&dims).zip(&slices) {
+                    let base_r = step * start;
+                    let (r0, r1) = (step * idx - base_r, (step * (idx + 1)).min(dim0) - base_r);
+                    h.update(&bytes[r0 * stride..r1 * stride]);
+                }
+                if !tail.is_empty() {
+                    h.update(tail);
+                }
+                check_sum(label, idx, h.finish(), exp)?;
+            }
+            start = end;
+        }
+        return Ok(());
+    }
     for (idx, &exp) in want.iter().enumerate() {
         let mut h = Xxh64::new();
-        h.update(&slice_dim0(base, a, sa * idx, sa * (idx + 1))?);
-        h.update(&slice_dim0(base, b, sb * idx, sb * (idx + 1))?);
+        for &(name, step) in parts {
+            h.update(&slice_dim0(base, name, step * idx, step * (idx + 1))?);
+        }
         if !tail.is_empty() {
             h.update(tail);
         }
@@ -588,47 +640,43 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
             };
             let own = format!("{stem}.{own_s}");
             let other = base.bytes(&format!("{stem}.{other_s}"))?;
-            hash_blocks(base, &label, [(&codes, 1), (&own, 128)], &other, &want)?;
+            hash_blocks(base, &label, &[(&codes, 1), (&own, 128)], &other, &want)?;
         }
         ROWS => {
             let codes = coded(View::plain(base), &format!("{stem}.rows"))?.0;
             let svh = format!("{stem}.svh");
             let suh = base.bytes(&format!("{stem}.suh"))?;
-            hash_blocks(base, &label, [(&codes, 128), (&svh, 128)], &suh, &want)?;
+            hash_blocks(base, &label, &[(&codes, 128), (&svh, 128)], &suh, &want)?;
         }
         INT4 => {
             let (q, s) = (format!("{stem}.q4"), format!("{stem}.s4"));
-            hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
+            hash_blocks(base, &label, &[(&q, step), (&s, step)], &[], &want)?;
         }
         MXFP8 => {
             let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
+            hash_blocks(base, &label, &[(&q, 128), (&s, 128)], &[], &want)?;
         }
         FP8_ROW => {
             let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
+            hash_blocks(base, &label, &[(&q, 128), (&s, 128)], &[], &want)?;
         }
         FP8_BLOCK => {
             let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 1)], &[], &want)?;
+            hash_blocks(base, &label, &[(&q, 128), (&s, 1)], &[], &want)?;
         }
         8 => {
             let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
             let (sq, ss) = if in_side { (1, 1) } else { (128, 4) };
-            hash_blocks(base, &label, [(&q, sq), (&s, ss)], &[], &want)?;
+            hash_blocks(base, &label, &[(&q, sq), (&s, ss)], &[], &want)?;
         }
         BF16 | FP32 => {
             let ext = if rec.format == BF16 { "bf16" } else { "fp32" };
             let data = format!("{stem}.{ext}");
-            for (idx, &exp) in want.iter().enumerate() {
-                let mut h = Xxh64::new();
-                h.update(&slice_dim0(base, &data, 128 * idx, 128 * (idx + 1))?);
-                check_sum(&label, idx, h.finish(), exp)?;
-            }
+            hash_blocks(base, &label, &[(&data, 128)], &[], &want)?;
         }
         0 if is_int8 => {
             let (q, s) = (format!("{stem}.q8"), format!("{stem}.s8"));
-            hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
+            hash_blocks(base, &label, &[(&q, step), (&s, step)], &[], &want)?;
         }
         other => {
             return Err(Error::Format(format!(

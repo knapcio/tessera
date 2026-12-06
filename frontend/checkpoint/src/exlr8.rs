@@ -9,20 +9,21 @@ mod qheal_test;
 mod shard;
 
 use crate::file::{Error, File};
-use crate::offer::{Offer, Slice, Stored};
+use crate::offer::{Offer, Slice};
 pub use experts::Manifest;
 #[cfg(test)]
 pub(crate) use format::Xxh64;
-use format::{BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, record};
-use pack::open_local;
+use format::{BF16, FP32, codes, halves, matrix, packed_dense, record};
+use pack::{layer_forms, open_expert_chunk, open_local};
 use qheal::{QHeal, View};
-use shard::{Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, past, scan_extras};
+use shard::{
+    Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, offered, past, scan_extras,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tessera_engine::trellis::Codebook;
 pub use tessera_engine::trellis::rotated;
-use tessera_engine::{F16, Reads, trellis};
+use tessera_engine::{F16, Reads};
 
 /// How a release lays out its dense shards.
 enum Layout {
@@ -351,69 +352,19 @@ impl Release {
     /// Trellis forms for one routed layer's projections.
     fn expert_forms(&self, layer: usize) -> Result<experts::Forms, String> {
         let index = experts::index_file(layer);
-        let projs = self.expert_projs(layer);
-        let in_manifest = self.experts_widths().check_layer(layer, projs)?;
-        let want_shared = in_manifest
-            || self
-                .with(&index, |f| Ok(experts::has_shared(f)))
-                .unwrap_or(false);
-        let (mut routed, mut shared) = ([None; 3], [None; 3]);
-        for &p in projs {
-            let kr = self.expert_width(layer, false, p);
-            let ks = self.expert_width(layer, true, p);
-            let book = |k2: u32, is_shared: bool| -> Result<Codebook, String> {
-                let file = experts::codes_file(layer, k2);
-                if !self.exists(&file) {
+        let (widths, fb) = (self.experts_widths(), self.width * 2);
+        self.with(&index, |f| {
+            Ok(layer_forms(layer, f, widths, fb, &|file, is_shared, p| {
+                if !self.exists(file) {
                     return Err(format!(
                         "layer {layer}: {index}.safetensors has no {file}.safetensors"
                     ));
                 }
-                let book = self
-                    .with(&file, |f| experts::codebook(f, is_shared, p))
-                    .map_err(|e| format!("layer {layer}: {file}.safetensors: {e}"))?;
-                let tag = experts::width_tag(k2);
-                let ok = match is_shared {
-                    true => trellis::turned_for_half(k2, book).is_some(),
-                    false => trellis::form_for_half(k2, book).is_some(),
-                };
-                ok.then_some(book).ok_or_else(|| {
-                    format!("layer {layer}: {file}.safetensors lacks {tag} {book:?}")
-                })
-            };
-            let rbook = book(kr, false)?;
-            routed[p as usize] = Some(match self.expert_mix(layer, p) {
-                // Every width's file must use one codebook.
-                Some(each) => {
-                    for k2 in experts::distinct(each) {
-                        if !k2.is_multiple_of(2) {
-                            let tag = experts::width_tag(k2);
-                            return Err(format!(
-                                "layer {layer}: mixed {} {tag} unsupported",
-                                p.name()
-                            ));
-                        }
-                        if book(k2, false)? != rbook {
-                            return Err(format!("layer {layer}: mixed {} codebooks", p.name()));
-                        }
-                    }
-                    trellis::mixed_for(rbook)
-                        .ok_or_else(|| format!("layer {layer}: mixed {rbook:?} unsupported"))?
-                }
-                None => trellis::form_for_half(kr, rbook).ok_or_else(|| {
-                    let tag = experts::width_tag(kr);
-                    format!("layer {layer}: {tag} {rbook:?} unsupported")
-                })?,
-            });
-            if want_shared {
-                shared[p as usize] = trellis::turned_for_half(ks, book(ks, true)?);
-                self.with(&index, |f| Ok(experts::check_shared_side(f, layer, ks, p)))
-                    .map_err(|e| format!("layer {layer}: {index}.safetensors: {e}"))??;
-            }
-        }
-        Ok(experts::Forms {
-            routed,
-            shared: want_shared.then_some(shared),
+                self.with(file, |cf| experts::codebook(cf, is_shared, p))
+                    .map_err(|e| format!("layer {layer}: {file}.safetensors: {e}"))
+            }))
         })
+        .map_err(|e| format!("layer {layer}: {index}.safetensors: {e}"))?
     }
 
     /// Verifies unmodified base expert checksums when qheal targets them.
@@ -677,7 +628,7 @@ impl Release {
         if missing.len() <= 1 {
             return;
         }
-        let opened = open_local(dir, &missing, self.reads);
+        let (opened, _) = open_local(dir, &missing, self.reads);
         let mut files = self.files.lock().expect("exlr8 files");
         for (name, f) in opened {
             files.entry(name).or_insert(f);
@@ -687,6 +638,26 @@ impl Release {
     fn open_shards(&self, shards: &[Shard]) {
         let names: Vec<&str> = shards.iter().map(|s| s.file.as_str()).collect();
         self.open_names(&names);
+    }
+
+    fn open_expert_shards(&self, layers: &[usize]) {
+        let Where::Dir(dir) = &self.at else {
+            return;
+        };
+        let (widths, fb) = (self.experts_widths(), self.width * 2);
+        let batch = crate::disk::dir_max_readers(dir).clamp(1, 4);
+        for chunk in layers.chunks(batch) {
+            let idx_names: Vec<(usize, String)> = chunk
+                .iter()
+                .map(|&l| (l, experts::index_file(l)))
+                .filter(|(_, f)| self.exists(f))
+                .collect();
+            if !open_expert_chunk(dir, self.reads, &self.files, &idx_names, widths, fb, |c| {
+                self.exists(c)
+            }) {
+                break;
+            }
+        }
     }
 
     /// Every shard, and how its names become HF names.
@@ -724,83 +695,6 @@ impl Release {
         out
     }
 
-    /// A shard's slices, keeping each matrix in its compact form.
-    fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
-        let raw = f.slices();
-        let mut out = Vec::new();
-        for s in &raw {
-            let Some(stem) = s.name.strip_suffix(".record") else {
-                continue;
-            };
-            let Some(matrix) = shard.matrix(stem) else {
-                continue;
-            };
-            let name = |part: &str| shard.name(&format!("{matrix}.{part}"));
-            let plain = View::plain(f);
-            let r = record(plain, stem);
-            let rows = r.as_ref().is_ok_and(|r| r.format == ROWS);
-            let side = |s: &str| f.shape(&format!("{stem}.{s}")).filter(|_| !rows);
-            let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
-                // Other formats decode to the HF weight.
-                if let Ok(r) = r {
-                    out.push(Slice {
-                        name: name("weight"),
-                        shape: vec![r.out, r.inp],
-                        stored: dense_stored(&r),
-                    });
-                }
-                continue;
-            };
-            let (inp, outp) = (suh[0], svh[0]);
-            let Ok((tensor, book)) = coded(plain, &format!("{stem}.trellis")) else {
-                continue;
-            };
-            let Some(entries) = f.shape(&tensor) else {
-                continue;
-            };
-            let k = (entries[0] * entries[1] * 8 / (inp * outp)) as u32;
-            let Some(form) = trellis::form_for(k, book) else {
-                continue;
-            };
-            // Keep the matrix packed, its rotations beside the codes.
-            let whole = trellis::turned_for(k, book).map_or(Stored::F32, Stored::Form);
-            let parts = [
-                ("weight", vec![outp, inp], whole),
-                ("codes", vec![outp, inp], Stored::Form(form)),
-                ("suh", vec![inp], Stored::F16),
-                ("svh", vec![outp], Stored::F16),
-            ];
-            for (part, shape, stored) in parts {
-                out.push(Slice {
-                    name: name(part),
-                    shape,
-                    stored,
-                });
-            }
-        }
-        // Each matrix's stored parts, then codebook-named codes.
-        let parts = [
-            "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q4", "s4",
-            "q2", "s2", "e8m0", "bf16", "fp32",
-        ];
-        let part = |n: &str| {
-            n.rsplit_once('.').is_some_and(|(stem, end)| {
-                parts.contains(&end) && f.shape(&format!("{stem}.record")).is_some()
-            }) || n.contains(".trellis.")
-                || n.contains(".rows.")
-                || n.starts_with("__pad")
-        };
-        for s in raw {
-            let kept = shard.plain && !s.name.starts_with("__pad");
-            if kept || !part(&s.name) {
-                out.push(Slice {
-                    name: shard.name(&s.name),
-                    ..s
-                });
-            }
-        }
-        out
-    }
     /// Scans shards once, returning offered slices and gap notes.
     fn scan(&self) -> (Vec<Slice>, Vec<String>) {
         if let Some(cached) = self.slices.lock().expect("exlr8 slices").as_ref() {
@@ -811,7 +705,7 @@ impl Release {
         let mut out = Vec::new();
         let mut notes = Vec::new();
         for shard in shards {
-            let slices = self.with(&shard.file, |f| Ok(Self::offered(f, &shard)));
+            let slices = self.with(&shard.file, |f| Ok(offered(f, &shard)));
             out.extend(slices.unwrap_or_default());
         }
         let Some(prefix) = self.expert_prefix().map(str::to_string) else {
@@ -852,6 +746,7 @@ impl Release {
         }
         layers.sort_unstable();
         layers.dedup();
+        self.open_expert_shards(&layers);
         for layer in layers {
             let index = experts::index_file(layer);
             if !self.has(&index) {
@@ -983,7 +878,19 @@ impl Offer for Release {
     }
 
     fn max_readers(&self) -> usize {
-        let files = self.files.lock().expect("exlr8 files");
-        files.values().next().map_or(1, |f| f.max_readers())
+        if let Some(cap) = self
+            .files
+            .lock()
+            .expect("exlr8 files")
+            .values()
+            .map(|f| f.max_readers())
+            .min()
+        {
+            return cap;
+        }
+        match &self.at {
+            Where::Dir(dir) => crate::disk::dir_max_readers(dir),
+            Where::Url(_) => 1,
+        }
     }
 }
